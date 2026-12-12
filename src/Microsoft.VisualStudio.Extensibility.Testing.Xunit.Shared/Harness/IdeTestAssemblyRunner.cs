@@ -80,6 +80,18 @@ namespace Xunit.Harness
             _ideInstancesInTests = new HashSet<VisualStudioInstanceKey>();
         }
 
+        protected override async Task<RunSummary> RunTestCollectionsAsync(IMessageBus messageBus, CancellationTokenSource cancellationTokenSource)
+        {
+            try
+            {
+                return await base.RunTestCollectionsAsync(messageBus, cancellationTokenSource).ConfigureAwait(false);
+            }
+            finally
+            {
+                VisualStudioProcessJob.EndRemaining();
+            }
+        }
+
         protected override async Task BeforeTestAssemblyFinishedAsync()
         {
             _ideInstancesInTests = null;

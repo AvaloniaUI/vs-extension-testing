@@ -231,6 +231,7 @@ namespace Xunit.Harness
             {
                 // We are starting a new instance, so ensure we close the currently running instance, if it exists
                 _currentlyRunningInstance?.Close();
+                _currentlyRunningInstance = null;
 
                 var instance = LocateVisualStudioInstance(version, requiredPackageIds);
                 supportedPackageIds = instance.Item3;
@@ -238,7 +239,8 @@ namespace Xunit.Harness
                 actualVersion = instance.Item2;
                 instanceId = instance.Item5;
 
-                hostProcess = await StartNewVisualStudioProcessAsync(installationPath, version, rootSuffix, environmentVariables, extensionFiles, instanceId).ConfigureAwait(true);
+                var endWithTestProcess = !_leaveRunning;
+                hostProcess = await StartNewVisualStudioProcessAsync(installationPath, version, rootSuffix, environmentVariables, extensionFiles, instanceId, endWithTestProcess).ConfigureAwait(true);
 
                 // We wait until the DTE instance is up before we're good. If it never appears the
                 // IDE is wedged or dead rather than slow, so kill it and launch once more — a
@@ -246,7 +248,7 @@ namespace Xunit.Harness
                 // single test having run.
                 var handshake = await WaitForDteWithRelaunchAsync(
                     hostProcess,
-                    () => StartNewVisualStudioProcessAsync(installationPath, version, rootSuffix, environmentVariables, extensionFiles, instanceId)).ConfigureAwait(true);
+                    () => StartNewVisualStudioProcessAsync(installationPath, version, rootSuffix, environmentVariables, extensionFiles, instanceId, endWithTestProcess)).ConfigureAwait(true);
                 hostProcess = handshake.HostProcess;
                 dte = handshake.Dte;
             }
@@ -278,7 +280,17 @@ namespace Xunit.Harness
                 _currentlyRunningInstance.Close(exitHostProcess: false);
             }
 
-            _currentlyRunningInstance = new VisualStudioInstance(hostProcess, dte, actualVersion, supportedPackageIds, installationPath);
+            try
+            {
+                _currentlyRunningInstance = new VisualStudioInstance(hostProcess, dte, actualVersion, supportedPackageIds, installationPath);
+            }
+            catch when (shouldStartNewInstance)
+            {
+                // Nothing references the new process yet, so nothing else would close it.
+                TryKillProcess(hostProcess);
+                throw;
+            }
+
             if (shouldStartNewInstance)
             {
                 var harnessAssemblyDirectory = Path.GetDirectoryName(typeof(VisualStudioInstanceFactory).Assembly.CodeBase);
@@ -445,6 +457,7 @@ namespace Xunit.Harness
 
                     if (attempt >= 2)
                     {
+                        TryKillProcess(hostProcess);
                         throw;
                     }
 
@@ -457,6 +470,19 @@ namespace Xunit.Harness
                     DataCollectionService.RecordHarnessPhase("dte-handshake: relaunching devenv after failed handshake");
                     hostProcess = await relaunch().ConfigureAwait(true);
                 }
+            }
+        }
+
+        /// <summary>Kills a devenv that failed to start, without hiding the startup failure.</summary>
+        private static void TryKillProcess(Process process)
+        {
+            try
+            {
+                IntegrationHelper.KillProcess(process);
+            }
+            catch (Exception e)
+            {
+                DataCollectionService.RecordHarnessPhase($"devenv-launch: could not kill devenv (PID {process.Id}) after a failed start — {e.GetType().Name}: {e.Message}");
             }
         }
 
@@ -626,7 +652,9 @@ namespace Xunit.Harness
                 TaskScheduler.Default);
         }
 
-        private static async Task<Process> StartNewVisualStudioProcessAsync(string installationPath, Version version, string? rootSuffix, ImmutableDictionary<string, string> environmentVariables, ImmutableList<string> extensionFiles, string vsInstanceId)
+        /// <param name="endWithTestProcess">Whether the instance is ended when the test process
+        /// exits, even if the harness never gets to close it.</param>
+        private static async Task<Process> StartNewVisualStudioProcessAsync(string installationPath, Version version, string? rootSuffix, ImmutableDictionary<string, string> environmentVariables, ImmutableList<string> extensionFiles, string vsInstanceId, bool endWithTestProcess)
         {
             var vsExeFile = Path.Combine(installationPath, @"Common7\IDE\devenv.exe");
             var vsRegEditExeFile = Path.Combine(installationPath, @"Common7\IDE\VsRegEdit.exe");
@@ -815,6 +843,10 @@ namespace Xunit.Harness
             IntegrationHelper.KillProcess("dexplore");
 
             var process = Process.Start(CreateStartInfo(vsExeFile, silent: false, vsLaunchArgs));
+            if (endWithTestProcess)
+            {
+                VisualStudioProcessJob.Add(process);
+            }
 
             // Run the snapshot collection operation, but don't block on its completion for the actual test execution
             StartPeriodicScreenshotsUntilExit(process, $"devenv{process.Id}");
